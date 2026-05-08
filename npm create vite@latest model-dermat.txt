@@ -1,0 +1,732 @@
+npm create vite@latest model-dermatology-workforce -- --template react
+cd model-dermatology-workforce
+npm install
+import { useState, useMemo } from "react";
+
+// ── MODEL CONSTANTS DERIVED FROM WORKBOOK ────────────────────────────
+// Source: Workforce Model Workings sheet — indicative consultant job plan
+// 42 working weeks per year (allowing for leave / study / SPA)
+const WEEKS = 42;
+
+// Consultant clinic capacity caps (per clinic, regardless of patient mix)
+const CLINIC_CAP = 12;            // max 12 patients per consultant clinic, any mix
+const OPPROC_PER_LIST = 5;        // procedures per OPPROC list
+const TELEDERM_PER_PA = 30;
+const AAG_PER_PA = 30;
+
+// Activity profile splits (from NCA Activity Profile / Tameside-Stockport Summary baseline)
+// These convert "First appt" total demand into delivery channel mix
+const ACTIVITY_SPLITS = {
+  first: { noOPPROC: 0.58, outpatientOPPROC: 0.31, theatreOPPROC: 0.11 },
+  fu:    { noOPPROC: 0.56, outpatientOPPROC: 0.30, theatreOPPROC: 0.14 },
+};
+
+// PAs per WTE (10 PA job plan, 1.5 SPA → 8.5 DCC)
+const DCC_PA_PER_WTE = 8.5;
+
+// Standardised workforce model — consultant fixed at 40% of total team
+// Remaining 60% distributed across supporting roles
+const STANDARDISED_WORKFORCE_MIX = {
+  consultant:      { share: 0.40, capacityFactor: 1.00, label: "Consultant", colour: "#1c1917" },
+  specialtyDoctor: { share: 0.10, capacityFactor: 0.85, label: "Specialty Doctor", colour: "#57534e" },
+  trainee:         { share: 0.05, capacityFactor: 0.50, label: "Trainee", colour: "#a8a29e" },
+  physAssoc:       { share: 0.08, capacityFactor: 0.70, label: "Physician's Associate", colour: "#78716c" },
+  nurse:           { share: 0.27, capacityFactor: 0.65, label: "CNS / Nurse", colour: "#0f766e" },
+  gpwer:           { share: 0.10, capacityFactor: 0.85, label: "GPwER", colour: "#b45309" },
+};
+
+export default function WorkforceModel() {
+  // ── INPUTS — referral demand (anonymised, rounded) ──────────────────
+  const [referrals, setReferrals] = useState({
+    routine: 3000,
+    urgent: 1000,
+    suspectedCancer: 6000,
+  });
+
+  // Telederm conversion — % of suspected cancer routed via telederm
+  // Workbook end-state: 100%; here defaulted to 40% per user spec
+  const [telederm2WWPct, setTelederm2WWPct] = useState(40);
+
+  // Of telederm-triaged 2WW, what % still need a F2F new appt
+  // (the "telederm to face-to-face conversion" — typically ~30-40%)
+  const [teledermToF2FPct, setTeledermToF2FPct] = useState(35);
+
+  // F:FU ratio — workbook value 1.6
+  const [fuRatio, setFuRatio] = useState(1.6);
+
+  // 5-year growth rates — workbook defaults
+  const [growthRates, setGrowthRates] = useState([5.8, 4.5, 3.0, 3.0, 2.5]);
+  const setGrowth = (i, v) => {
+    const next = [...growthRates];
+    next[i] = parseFloat(v) || 0;
+    setGrowthRates(next);
+  };
+
+  const setRef = (k, v) => setReferrals({ ...referrals, [k]: parseFloat(v) || 0 });
+
+  // ── CALCULATION (matches workbook logic) ─────────────────────────────
+  // Step 1: Telederm activity
+  // % of suspected cancer triaged via telederm
+  // residual goes to F2F new appt; telederm-to-F2F % also generates new appts
+  const calcYear = (year, base) => {
+    const yearGrowthFactor = growthRates
+      .slice(0, year)
+      .reduce((acc, g) => acc * (1 + g / 100), 1);
+
+    const totalReferrals = {
+      routine:          base.routine * yearGrowthFactor,
+      urgent:           base.urgent * yearGrowthFactor,
+      suspectedCancer:  base.suspectedCancer * yearGrowthFactor,
+    };
+
+    // Telederm activity
+    const teledermVolume = totalReferrals.suspectedCancer * (telederm2WWPct / 100);
+    const teledermToF2F = teledermVolume * (teledermToF2FPct / 100);
+
+    // First appointments (F2F)
+    // = Routine + Urgent + (Suspected Cancer NOT triaged via telederm) + (telederm cases that bounce back to F2F)
+    const directF2F = totalReferrals.suspectedCancer * (1 - telederm2WWPct / 100);
+    const firstAppts =
+      totalReferrals.routine +
+      totalReferrals.urgent +
+      directF2F +
+      teledermToF2F;
+
+    // Follow-ups
+    const fuAppts = firstAppts * fuRatio;
+
+    // Activity by channel (matches workbook lines 18-25)
+    const firstByChannel = {
+      noOPPROC:          firstAppts * ACTIVITY_SPLITS.first.noOPPROC,
+      outpatientOPPROC:  firstAppts * ACTIVITY_SPLITS.first.outpatientOPPROC,
+      theatreOPPROC:     firstAppts * ACTIVITY_SPLITS.first.theatreOPPROC,
+    };
+    const fuByChannel = {
+      noOPPROC:          fuAppts * ACTIVITY_SPLITS.fu.noOPPROC,
+      outpatientOPPROC:  fuAppts * ACTIVITY_SPLITS.fu.outpatientOPPROC,
+      theatreOPPROC:     fuAppts * ACTIVITY_SPLITS.fu.theatreOPPROC,
+    };
+
+    // Step 2: Convert activity → consultant-equivalent PAs
+    // Clinic PAs: max 12 patients per clinic regardless of mix (1 clinic = 1.25 PAs)
+    // Total clinic patients = First appts (any type) + No-OPPROC follow-ups
+    const totalClinicPatients =
+      firstAppts + fuByChannel.noOPPROC;
+    const annualClinicCapacityPerPA = (CLINIC_CAP / 1.25) * WEEKS;  // ≈ 9.6 patients per PA per week × 42
+    const pasClinic = totalClinicPatients / annualClinicCapacityPerPA;
+
+    // OPPROC PAs: 5 procedures per list (1 list = 1 PA)
+    const opprocVolume =
+      firstByChannel.outpatientOPPROC + firstByChannel.theatreOPPROC +
+      fuByChannel.outpatientOPPROC + fuByChannel.theatreOPPROC;
+    const annualOPPROCPerPA = OPPROC_PER_LIST * WEEKS;  // 5 × 42 = 210
+    const pasOPPROC = opprocVolume / annualOPPROCPerPA;
+
+    // Telederm PAs: 30 reads per PA per week
+    const annualTeledermPerPA = TELEDERM_PER_PA * WEEKS;  // 30 × 42 = 1,260
+    const pasTelederm = teledermVolume / annualTeledermPerPA;
+
+    const totalConsultantPAs = pasClinic + pasOPPROC + pasTelederm;
+    const totalConsultantWTE = totalConsultantPAs / DCC_PA_PER_WTE;
+
+    // Step 3: Standardised workforce — consultant fixed at 40% of total team
+    // Total establishment = consultant WTE / 0.40
+    const totalRequiredWTE = totalConsultantWTE / STANDARDISED_WORKFORCE_MIX.consultant.share;
+
+    const roleBreakdown = Object.entries(STANDARDISED_WORKFORCE_MIX).map(([k, r]) => ({
+      key: k,
+      label: r.label,
+      wte: totalRequiredWTE * r.share,
+      pas: totalRequiredWTE * r.share * DCC_PA_PER_WTE,
+      capacityFactor: r.capacityFactor,
+      share: r.share,
+    }));
+
+    return {
+      year,
+      growthFactor: yearGrowthFactor,
+      totalReferrals,
+      teledermVolume,
+      teledermToF2F,
+      directF2F,
+      firstAppts,
+      fuAppts,
+      firstByChannel,
+      fuByChannel,
+      pasBreakdown: {
+        clinic: pasClinic,
+        opproc: pasOPPROC,
+        telederm: pasTelederm,
+      },
+      totalClinicPatients,
+      opprocVolume,
+      totalConsultantPAs,
+      totalConsultantWTE,
+      totalRequiredWTE,
+      roleBreakdown,
+    };
+  };
+
+  const projection = useMemo(() => {
+    const years = [0, 1, 2, 3, 4, 5];
+    return years.map(y => calcYear(y, referrals));
+  }, [referrals, telederm2WWPct, teledermToF2FPct, fuRatio, growthRates]);
+
+  const baseYear = projection[0];
+
+  const fmt = (n, dp = 0) =>
+    isNaN(n) || !isFinite(n) ? "—" : Number(n).toLocaleString("en-GB", { maximumFractionDigits: dp, minimumFractionDigits: dp });
+  const fmt1 = (n) => fmt(n, 1);
+  const fmt2 = (n) => fmt(n, 2);
+
+  const totalReferralsBase = referrals.routine + referrals.urgent + referrals.suspectedCancer;
+
+  return (
+    <div className="min-h-screen bg-stone-50 text-stone-900">
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500&family=Inter:wght@400;500;600&display=swap');
+        body { font-family: 'Inter', sans-serif; }
+        .font-display { font-family: 'Fraunces', serif; font-feature-settings: 'ss01'; }
+        .font-mono { font-family: 'JetBrains Mono', monospace; }
+        input[type="number"] { font-family: 'JetBrains Mono', monospace; }
+      `}</style>
+
+      <header className="border-b border-stone-300 sticky top-0 bg-stone-50 z-10">
+        <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 bg-stone-900 text-stone-50 flex items-center justify-center font-display font-semibold">D</div>
+            <div>
+              <div className="font-display font-semibold tracking-tight">Model Dermatology Workforce</div>
+              <div className="text-[11px] uppercase tracking-widest text-stone-500">Activity & Workforce Tool · Anonymised demo</div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-6 py-12">
+        <section className="mb-10">
+          <h1 className="font-display text-5xl md:text-6xl font-semibold leading-[1.05] tracking-tight mb-6 max-w-3xl">
+            Set the demand.<br />
+            <em className="text-stone-700">The model does the rest.</em>
+          </h1>
+          <p className="text-stone-700 max-w-2xl leading-relaxed">
+            Recurrent referrals in. Activity demand, consultant PAs, and standardised workforce out — projected over five years. Calculation logic taken directly from the underlying NHS workforce model, applied here to anonymised illustrative numbers.
+          </p>
+        </section>
+
+        <div className="border-l-2 border-amber-700 bg-amber-50/60 px-5 py-4 mb-12 text-sm text-stone-800 leading-relaxed">
+          <span className="inline-block w-5 h-5 rounded-full bg-amber-700 text-amber-50 text-center text-xs font-semibold leading-5 mr-2">!</span>
+          <strong>Anonymised demonstrator.</strong> All figures are illustrative — referral volumes rounded to thousands. Calculation logic mirrors the source workbook: F:FU ratio 1.6, 42 working weeks, 8.5 DCC PAs per consultant WTE. The standardised workforce mix layers on top of consultant-equivalent PAs.
+        </div>
+
+        {/* SECTION 1 — REFERRAL INPUTS (workbook lines 12-15) */}
+        <Section number="01" title="Recurrent referral demand" subtitle="Annual referrals per year · the only required input">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-x-6 gap-y-4 mb-6">
+            <Field label="Routine referrals / year" hint="eRS routine pathway"><NumInput value={referrals.routine} onChange={(v) => setRef("routine", v)} /></Field>
+            <Field label="Urgent referrals / year" hint="Non-cancer urgent pathway"><NumInput value={referrals.urgent} onChange={(v) => setRef("urgent", v)} /></Field>
+            <Field label="Suspected cancer (2WW) / year" hint="Cancer pathway · drives telederm relationship"><NumInput value={referrals.suspectedCancer} onChange={(v) => setRef("suspectedCancer", v)} /></Field>
+          </div>
+          <div className="bg-stone-100 border border-stone-200 px-5 py-3 text-sm">
+            <span className="text-stone-600">Total annual referrals:</span> <span className="font-mono font-semibold ml-2">{fmt(totalReferralsBase)}</span>
+            <span className="text-stone-500 ml-4 text-xs">· of which suspected cancer: {fmt((referrals.suspectedCancer / totalReferralsBase) * 100, 0)}%</span>
+          </div>
+        </Section>
+
+        {/* SECTION 2 — TELEDERM RELATIONSHIP */}
+        <Section number="02" title="Teledermatology relationship" subtitle="How suspected cancer demand flows through telederm">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4 mb-6">
+            <SliderField
+              label="% of suspected cancer triaged via telederm"
+              hint="Workbook end-state assumes 100%; default here 40%"
+              value={telederm2WWPct} onChange={setTelederm2WWPct}
+              min={0} max={100} suffix="%" />
+            <SliderField
+              label="% of telederm cases needing F2F new appt"
+              hint="Telederm bounce-back rate · indicative 35%"
+              value={teledermToF2FPct} onChange={setTeledermToF2FPct}
+              min={0} max={70} suffix="%" />
+          </div>
+          <div className="bg-stone-100 border border-stone-200 px-5 py-4 text-sm">
+            <p className="text-stone-700 leading-relaxed">
+              Of {fmt(referrals.suspectedCancer)} suspected cancer referrals: <strong>{fmt(referrals.suspectedCancer * telederm2WWPct / 100)}</strong> triaged via telederm, of which <strong>{fmt(referrals.suspectedCancer * (telederm2WWPct / 100) * (teledermToF2FPct / 100))}</strong> still need a F2F new appointment. The remaining <strong>{fmt(referrals.suspectedCancer * (1 - telederm2WWPct / 100))}</strong> go directly to F2F.
+            </p>
+          </div>
+        </Section>
+
+        {/* SECTION 3 — F:FU RATIO */}
+        <Section number="03" title="Follow-up ratio" subtitle="Workbook value 1.6 · adjust as service redesign changes the relationship" tight>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6">
+            <SliderField
+              label="Follow-ups generated per first appt"
+              hint="Lower = more discharge-led model · workbook default 1.6"
+              value={fuRatio} onChange={setFuRatio}
+              min={0.5} max={3.0} step={0.1} suffix="" />
+          </div>
+        </Section>
+
+        {/* RESULTS — BASELINE YEAR ACTIVITY */}
+        <Section number="04" title="Baseline year · activity demand generated" subtitle="What the service has to deliver at current referral volumes">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-px bg-stone-300 border border-stone-300 mb-6">
+            <Stat label="First appointments / year" value={fmt(baseYear.firstAppts)} unit="post-telederm filtering" />
+            <Stat label="Follow-ups / year" value={fmt(baseYear.fuAppts)} unit={`F:FU ratio ${fuRatio}`} />
+            <Stat label="Telederm reads / year" value={fmt(baseYear.teledermVolume)} unit="suspected cancer triage" highlight />
+          </div>
+
+          <div className="border border-stone-200 bg-white">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-xs uppercase tracking-wider text-stone-500 border-b border-stone-200 bg-stone-50">
+                  <th className="px-4 py-3 font-medium">Activity channel</th>
+                  <th className="px-3 py-3 font-medium text-right">First / yr</th>
+                  <th className="px-3 py-3 font-medium text-right">Follow-up / yr</th>
+                  <th className="px-3 py-3 font-medium text-right">Total / yr</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr className="border-b border-stone-100">
+                  <td className="px-4 py-2.5">No OPPROC</td>
+                  <td className="px-3 py-2.5 text-right font-mono">{fmt(baseYear.firstByChannel.noOPPROC)}</td>
+                  <td className="px-3 py-2.5 text-right font-mono">{fmt(baseYear.fuByChannel.noOPPROC)}</td>
+                  <td className="px-3 py-2.5 text-right font-mono font-semibold">{fmt(baseYear.firstByChannel.noOPPROC + baseYear.fuByChannel.noOPPROC)}</td>
+                </tr>
+                <tr className="border-b border-stone-100">
+                  <td className="px-4 py-2.5">Outpatient OPPROC</td>
+                  <td className="px-3 py-2.5 text-right font-mono">{fmt(baseYear.firstByChannel.outpatientOPPROC)}</td>
+                  <td className="px-3 py-2.5 text-right font-mono">{fmt(baseYear.fuByChannel.outpatientOPPROC)}</td>
+                  <td className="px-3 py-2.5 text-right font-mono font-semibold">{fmt(baseYear.firstByChannel.outpatientOPPROC + baseYear.fuByChannel.outpatientOPPROC)}</td>
+                </tr>
+                <tr className="border-b border-stone-100">
+                  <td className="px-4 py-2.5">Theatre OPPROC</td>
+                  <td className="px-3 py-2.5 text-right font-mono">{fmt(baseYear.firstByChannel.theatreOPPROC)}</td>
+                  <td className="px-3 py-2.5 text-right font-mono">{fmt(baseYear.fuByChannel.theatreOPPROC)}</td>
+                  <td className="px-3 py-2.5 text-right font-mono font-semibold">{fmt(baseYear.firstByChannel.theatreOPPROC + baseYear.fuByChannel.theatreOPPROC)}</td>
+                </tr>
+                <tr className="bg-stone-100 font-semibold">
+                  <td className="px-4 py-2.5">Total F2F appointments</td>
+                  <td className="px-3 py-2.5 text-right font-mono">{fmt(baseYear.firstAppts)}</td>
+                  <td className="px-3 py-2.5 text-right font-mono">{fmt(baseYear.fuAppts)}</td>
+                  <td className="px-3 py-2.5 text-right font-mono">{fmt(baseYear.firstAppts + baseYear.fuAppts)}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </Section>
+
+        {/* SECTION 5 — PA REQUIREMENT */}
+        <Section number="05" title="Baseline year · consultant PA requirement" subtitle="Clinic capacity capped at 12 patients per clinic · OPPROC 5 per list · Telederm 30 per PA">
+          <div className="border border-stone-200 bg-white">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-xs uppercase tracking-wider text-stone-500 border-b border-stone-200 bg-stone-50">
+                  <th className="px-4 py-3 font-medium">Activity</th>
+                  <th className="px-3 py-3 font-medium text-right">Annual demand</th>
+                  <th className="px-3 py-3 font-medium text-right">PAs / week</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr className="border-b border-stone-100">
+                  <td className="px-4 py-2.5">Clinic activity (firsts + non-procedural FU)</td>
+                  <td className="px-3 py-2.5 text-right font-mono">{fmt(baseYear.totalClinicPatients)}</td>
+                  <td className="px-3 py-2.5 text-right font-mono">{fmt2(baseYear.pasBreakdown.clinic)}</td>
+                </tr>
+                <tr className="border-b border-stone-100">
+                  <td className="px-4 py-2.5">OPPROC (theatre & outpatient)</td>
+                  <td className="px-3 py-2.5 text-right font-mono">{fmt(baseYear.opprocVolume)}</td>
+                  <td className="px-3 py-2.5 text-right font-mono">{fmt2(baseYear.pasBreakdown.opproc)}</td>
+                </tr>
+                <tr className="border-b border-stone-100">
+                  <td className="px-4 py-2.5">Telederm</td>
+                  <td className="px-3 py-2.5 text-right font-mono">{fmt(baseYear.teledermVolume)}</td>
+                  <td className="px-3 py-2.5 text-right font-mono">{fmt2(baseYear.pasBreakdown.telederm)}</td>
+                </tr>
+                <tr className="bg-stone-900 text-stone-50 font-semibold">
+                  <td className="px-4 py-3">Total consultant PAs / week</td>
+                  <td></td>
+                  <td className="px-3 py-3 text-right font-mono">{fmt2(baseYear.totalConsultantPAs)}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </Section>
+
+        {/* SECTION 6 — WORKFORCE MIX */}
+        <Section number="06" title="Baseline year · standardised workforce" subtitle="Consultant fixed at 40% of total team · remaining 60% across supporting roles">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-px bg-stone-300 border border-stone-300 mb-6">
+            <Stat label="Consultant requirement" value={fmt1(baseYear.totalConsultantWTE)} unit="WTE consultants (40% of team)" />
+            <Stat label="Total team" value={fmt1(baseYear.totalRequiredWTE)} unit="WTE across whole clinical team" highlight />
+            <Stat label="DCC PAs / week" value={fmt(baseYear.totalRequiredWTE * DCC_PA_PER_WTE)} unit="across all roles · 8.5 PAs per WTE" />
+          </div>
+          <div className="border border-stone-200 bg-white">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-xs uppercase tracking-wider text-stone-500 border-b border-stone-200 bg-stone-50">
+                  <th className="px-4 py-3 font-medium">Role</th>
+                  <th className="px-3 py-3 font-medium text-right">% of team</th>
+                  <th className="px-3 py-3 font-medium text-right">WTE</th>
+                  <th className="px-3 py-3 font-medium text-right">DCC PAs / week</th>
+                </tr>
+              </thead>
+              <tbody>
+                {baseYear.roleBreakdown.map(r => (
+                  <tr key={r.key} className="border-b border-stone-100 last:border-0">
+                    <td className="px-4 py-2.5 font-medium">
+                      <span className="inline-block w-2.5 h-2.5 mr-2 align-middle" style={{ backgroundColor: STANDARDISED_WORKFORCE_MIX[r.key].colour }}></span>
+                      {r.label}
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-mono text-stone-600">{fmt(r.share * 100, 0)}%</td>
+                    <td className="px-3 py-2.5 text-right font-mono">{fmt1(r.wte)}</td>
+                    <td className="px-3 py-2.5 text-right font-mono">{fmt1(r.pas)}</td>
+                  </tr>
+                ))}
+                <tr className="bg-stone-50 font-semibold">
+                  <td className="px-4 py-3">Total</td>
+                  <td className="px-3 py-3 text-right font-mono">100%</td>
+                  <td className="px-3 py-3 text-right font-mono">{fmt1(baseYear.totalRequiredWTE)}</td>
+                  <td className="px-3 py-3 text-right font-mono">{fmt(baseYear.totalRequiredWTE * DCC_PA_PER_WTE)}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </Section>
+
+        {/* SECTION 7 — 5-YEAR PROJECTION */}
+        <Section number="07" title="5-year projection" subtitle="Year-on-year referral growth applied to the model">
+          <div className="grid grid-cols-5 gap-3 mb-6">
+            {[0, 1, 2, 3, 4].map(i => (
+              <div key={i}>
+                <div className="text-xs uppercase tracking-widest text-stone-500 mb-1">Yr {i + 1} growth</div>
+                <div className="flex items-center gap-1">
+                  <input type="number" step="0.1" value={growthRates[i]}
+                    onChange={(e) => setGrowth(i, e.target.value)}
+                    className="w-full bg-white border border-stone-300 px-2 py-1.5 text-sm font-mono focus:outline-none focus:border-stone-900" />
+                  <span className="text-stone-500 text-sm">%</span>
+                </div>
+              </div>
+            ))}
+          </div>
+          <div className="border border-stone-200 bg-white overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-xs uppercase tracking-wider text-stone-500 border-b border-stone-200 bg-stone-50">
+                  <th className="px-4 py-3 font-medium">Metric</th>
+                  {projection.map(p => (
+                    <th key={p.year} className="px-3 py-3 font-medium text-right">
+                      {p.year === 0 ? "Baseline" : `Yr ${p.year}`}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                <tr className="border-b border-stone-100">
+                  <td className="px-4 py-2.5 text-stone-600 text-xs italic">Cumulative growth</td>
+                  {projection.map(p => (
+                    <td key={p.year} className="px-3 py-2.5 text-right font-mono text-xs text-stone-500">
+                      {fmt((p.growthFactor - 1) * 100, 1)}%
+                    </td>
+                  ))}
+                </tr>
+                <tr className="border-b border-stone-100">
+                  <td className="px-4 py-2.5 font-medium">Total referrals</td>
+                  {projection.map(p => (
+                    <td key={p.year} className="px-3 py-2.5 text-right font-mono">
+                      {fmt(p.totalReferrals.routine + p.totalReferrals.urgent + p.totalReferrals.suspectedCancer)}
+                    </td>
+                  ))}
+                </tr>
+                <tr className="border-b border-stone-100">
+                  <td className="px-4 py-2.5">First appointments</td>
+                  {projection.map(p => (
+                    <td key={p.year} className="px-3 py-2.5 text-right font-mono">
+                      {fmt(p.firstAppts)}
+                    </td>
+                  ))}
+                </tr>
+                <tr className="border-b border-stone-100">
+                  <td className="px-4 py-2.5">Follow-ups</td>
+                  {projection.map(p => (
+                    <td key={p.year} className="px-3 py-2.5 text-right font-mono">
+                      {fmt(p.fuAppts)}
+                    </td>
+                  ))}
+                </tr>
+                <tr className="border-b border-stone-100">
+                  <td className="px-4 py-2.5">Telederm reads</td>
+                  {projection.map(p => (
+                    <td key={p.year} className="px-3 py-2.5 text-right font-mono">
+                      {fmt(p.teledermVolume)}
+                    </td>
+                  ))}
+                </tr>
+                <tr className="border-b border-stone-100 bg-stone-50">
+                  <td className="px-4 py-2.5 font-semibold">Consultant PAs / wk</td>
+                  {projection.map(p => (
+                    <td key={p.year} className="px-3 py-2.5 text-right font-mono font-semibold">
+                      {fmt1(p.totalConsultantPAs)}
+                    </td>
+                  ))}
+                </tr>
+                <tr className="border-b border-stone-100 bg-stone-50">
+                  <td className="px-4 py-2.5 font-semibold">Consultant-equiv WTE</td>
+                  {projection.map(p => (
+                    <td key={p.year} className="px-3 py-2.5 text-right font-mono font-semibold">
+                      {fmt1(p.totalConsultantWTE)}
+                    </td>
+                  ))}
+                </tr>
+                <tr className="bg-stone-900 text-stone-50 font-semibold">
+                  <td className="px-4 py-3">Total team WTE</td>
+                  {projection.map(p => (
+                    <td key={p.year} className="px-3 py-3 text-right font-mono">
+                      {fmt1(p.totalRequiredWTE)}
+                    </td>
+                  ))}
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p className="text-xs text-stone-500 mt-3 italic">
+            Default growth: Yr1 5.8%, Yr2 4.5%, Yr3 onwards 3%. Workbook source values; intended to reflect rate of GM dermatology referral growth from eRS data.
+          </p>
+        </Section>
+
+        {/* SECTION 8 — 5-YEAR WORKFORCE PROJECTION BY GRADE */}
+        <Section number="08" title="5-year workforce projection by grade" subtitle="Total establishment (WTE) required by role · year on year">
+          <WorkforceChart projection={projection} />
+          <div className="border border-stone-200 bg-white overflow-x-auto mt-6">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-xs uppercase tracking-wider text-stone-500 border-b border-stone-200 bg-stone-50">
+                  <th className="px-4 py-3 font-medium">Role</th>
+                  {projection.map(p => (
+                    <th key={p.year} className="px-3 py-3 font-medium text-right">
+                      {p.year === 0 ? "Baseline" : `Yr ${p.year}`}
+                    </th>
+                  ))}
+                  <th className="px-3 py-3 font-medium text-right">Δ vs base</th>
+                </tr>
+              </thead>
+              <tbody>
+                {Object.keys(STANDARDISED_WORKFORCE_MIX).map(roleKey => {
+                  const baseWte = projection[0].roleBreakdown.find(r => r.key === roleKey)?.wte || 0;
+                  const finalWte = projection[projection.length - 1].roleBreakdown.find(r => r.key === roleKey)?.wte || 0;
+                  const delta = finalWte - baseWte;
+                  return (
+                    <tr key={roleKey} className="border-b border-stone-100 last:border-0">
+                      <td className="px-4 py-2.5 font-medium">
+                        <span className="inline-block w-2.5 h-2.5 mr-2 align-middle" style={{ backgroundColor: STANDARDISED_WORKFORCE_MIX[roleKey].colour }}></span>
+                        {STANDARDISED_WORKFORCE_MIX[roleKey].label}
+                      </td>
+                      {projection.map(p => {
+                        const role = p.roleBreakdown.find(r => r.key === roleKey);
+                        return (
+                          <td key={p.year} className="px-3 py-2.5 text-right font-mono">
+                            {fmt1(role?.wte || 0)}
+                          </td>
+                        );
+                      })}
+                      <td className={`px-3 py-2.5 text-right font-mono font-semibold ${delta > 0 ? "text-red-700" : "text-stone-600"}`}>
+                        +{fmt1(delta)}
+                      </td>
+                    </tr>
+                  );
+                })}
+                <tr className="bg-stone-900 text-stone-50 font-semibold">
+                  <td className="px-4 py-3">Total team WTE</td>
+                  {projection.map(p => (
+                    <td key={p.year} className="px-3 py-3 text-right font-mono">
+                      {fmt1(p.totalRequiredWTE)}
+                    </td>
+                  ))}
+                  <td className="px-3 py-3 text-right font-mono">
+                    +{fmt1(projection[projection.length - 1].totalRequiredWTE - projection[0].totalRequiredWTE)}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p className="text-xs text-stone-500 mt-3 italic">
+            Recruitment ask = Δ vs baseline · this is the substantive establishment growth required to deliver demand under the standardised model.
+          </p>
+        </Section>
+
+        <section className="mt-20 pt-12 border-t border-stone-300">
+          <h3 className="font-display text-xl font-semibold mb-2">Limitations</h3>
+          <p className="text-stone-700 max-w-2xl mb-4 leading-relaxed text-sm">
+            Telederm AI second-read not modelled. Backlog clearance not modelled (recurrent demand only). No PA requirement assumed for referral triage. Standard SPA allocation 1.5 per 10 PA job plan. GPwER capacity assumed via session purchase. Standardised workforce mix is illustrative — production version would draw real role splits from live workforce returns.
+          </p>
+        </section>
+
+        <footer className="mt-12 pt-8 border-t border-stone-200 text-xs text-stone-500 flex justify-between flex-wrap gap-2">
+          <span>Model Dermatology Workforce · v1.0</span>
+          <span>Anonymised illustrative model · Not for service decisions</span>
+        </footer>
+      </main>
+    </div>
+  );
+}
+
+function WorkforceChart({ projection }) {
+  const ROLES = Object.keys(STANDARDISED_WORKFORCE_MIX);
+  const maxTotal = Math.max(...projection.map(p => p.totalRequiredWTE)) * 1.15;
+
+  const W = 720;
+  const H = 320;
+  const PAD_L = 40;
+  const PAD_B = 40;
+  const PAD_T = 20;
+  const PAD_R = 20;
+  const chartW = W - PAD_L - PAD_R;
+  const chartH = H - PAD_T - PAD_B;
+  const barW = chartW / projection.length * 0.65;
+  const gap = chartW / projection.length;
+
+  const yScale = (v) => PAD_T + chartH - (v / maxTotal) * chartH;
+
+  // Y-axis ticks
+  const tickCount = 5;
+  const ticks = Array.from({ length: tickCount + 1 }, (_, i) => (maxTotal / tickCount) * i);
+
+  return (
+    <div className="border border-stone-200 bg-white p-5">
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto" style={{ maxHeight: "360px" }}>
+        {/* Y-axis grid */}
+        {ticks.map((t, i) => (
+          <g key={i}>
+            <line x1={PAD_L} x2={W - PAD_R} y1={yScale(t)} y2={yScale(t)} stroke="#e7e5e4" strokeWidth={1} />
+            <text x={PAD_L - 8} y={yScale(t) + 4} textAnchor="end" fontSize="10" fill="#78716c" fontFamily="JetBrains Mono">
+              {t.toFixed(0)}
+            </text>
+          </g>
+        ))}
+
+        {/* Bars */}
+        {projection.map((p, i) => {
+          const x = PAD_L + i * gap + (gap - barW) / 2;
+          let yCursor = PAD_T + chartH;
+          return (
+            <g key={p.year}>
+              {ROLES.map(roleKey => {
+                const role = p.roleBreakdown.find(r => r.key === roleKey);
+                const wte = role?.wte || 0;
+                const segH = (wte / maxTotal) * chartH;
+                yCursor -= segH;
+                return (
+                  <rect
+                    key={roleKey}
+                    x={x}
+                    y={yCursor}
+                    width={barW}
+                    height={segH}
+                    fill={STANDARDISED_WORKFORCE_MIX[roleKey].colour}
+                  />
+                );
+              })}
+              {/* Total label above bar */}
+              <text
+                x={x + barW / 2}
+                y={yScale(p.totalRequiredWTE) - 6}
+                textAnchor="middle"
+                fontSize="11"
+                fontWeight="600"
+                fill="#1c1917"
+                fontFamily="Inter"
+              >
+                {p.totalRequiredWTE.toFixed(1)}
+              </text>
+              {/* X-axis label */}
+              <text
+                x={x + barW / 2}
+                y={H - PAD_B + 18}
+                textAnchor="middle"
+                fontSize="11"
+                fill="#57534e"
+                fontFamily="Inter"
+              >
+                {p.year === 0 ? "Baseline" : `Yr ${p.year}`}
+              </text>
+            </g>
+          );
+        })}
+
+        {/* Y-axis label */}
+        <text
+          x={12}
+          y={PAD_T + chartH / 2}
+          textAnchor="middle"
+          fontSize="10"
+          fill="#78716c"
+          fontFamily="Inter"
+          transform={`rotate(-90, 12, ${PAD_T + chartH / 2})`}
+        >
+          Total WTE
+        </text>
+      </svg>
+
+      {/* Legend */}
+      <div className="flex flex-wrap gap-x-5 gap-y-2 mt-4 pt-4 border-t border-stone-200">
+        {ROLES.map(roleKey => (
+          <div key={roleKey} className="flex items-center gap-2 text-xs text-stone-700">
+            <span className="inline-block w-3 h-3" style={{ backgroundColor: STANDARDISED_WORKFORCE_MIX[roleKey].colour }}></span>
+            {STANDARDISED_WORKFORCE_MIX[roleKey].label}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Section({ number, title, subtitle, children, tight }) {
+  return (
+    <section className={tight ? "mb-10" : "mb-14"}>
+      <div className="flex items-baseline gap-4 mb-2">
+        <span className="font-mono text-stone-400 text-sm">{number}</span>
+        <h2 className="font-display text-2xl font-semibold tracking-tight">{title}</h2>
+      </div>
+      <p className="text-xs uppercase tracking-widest text-stone-500 mb-6 ml-10">{subtitle}</p>
+      <div className="ml-0 md:ml-10">{children}</div>
+    </section>
+  );
+}
+
+function Field({ label, hint, children }) {
+  return (
+    <label className="block">
+      <div className="text-sm font-medium text-stone-900 mb-1">{label}</div>
+      {hint && <div className="text-xs text-stone-500 mb-2">{hint}</div>}
+      {children}
+    </label>
+  );
+}
+
+function NumInput({ value, onChange, step = "1" }) {
+  return (
+    <input type="number" value={value} step={step}
+      onChange={(e) => onChange(parseFloat(e.target.value) || 0)}
+      className="w-full bg-white border border-stone-300 px-3 py-2 text-base focus:outline-none focus:border-stone-900 focus:ring-1 focus:ring-stone-900 transition-colors" />
+  );
+}
+
+function SliderField({ label, value, onChange, min, max, step = 1, suffix, hint }) {
+  return (
+    <div>
+      <div className="flex justify-between items-baseline mb-1">
+        <div className="text-sm font-medium text-stone-900">{label}</div>
+        <div className="font-mono text-base font-semibold">{value}{suffix}</div>
+      </div>
+      {hint && <div className="text-xs text-stone-500 mb-2">{hint}</div>}
+      <input type="range" min={min} max={max} step={step} value={value}
+        onChange={(e) => onChange(parseFloat(e.target.value))}
+        className="w-full accent-stone-900" />
+    </div>
+  );
+}
+
+function Stat({ label, value, unit, highlight }) {
+  return (
+    <div className={`p-5 ${highlight ? "bg-stone-900 text-stone-50" : "bg-white"}`}>
+      <div className={`text-xs uppercase tracking-widest mb-2 ${highlight ? "text-stone-400" : "text-stone-500"}`}>{label}</div>
+      <div className="font-display text-3xl font-semibold tracking-tight leading-none mb-1">{value}</div>
+      <div className={`text-xs ${highlight ? "text-stone-400" : "text-stone-500"}`}>{unit}</div>
+    </div>
+  );
+}
